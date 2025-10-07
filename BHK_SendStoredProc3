@@ -1,0 +1,157 @@
+USE [master]
+GO
+/****** Object:  StoredProcedure [dbo].[BHK_SendStoredProc3]    Script Date: 10/7/2025 4:10:10 AM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+
+ALTER PROCEDURE [dbo].[BHK_SendStoredProc3]
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE 
+        @DatabaseName SYSNAME,
+        @SQL NVARCHAR(MAX),
+        @ThisRun DATETIME = GETDATE(),
+        @LastRun DATETIME;
+
+    ----------------------------------------------------------------
+    -- Local temp table for this run BK
+    ----------------------------------------------------------------
+    IF OBJECT_ID('tempdb..#StoredProceduresFunctionsInfo') IS NOT NULL
+        DROP TABLE #StoredProceduresFunctionsInfo;
+
+    CREATE TABLE #StoredProceduresFunctionsInfo (
+        DatabaseName SYSNAME,
+        SchemaName SYSNAME,
+        ObjectName SYSNAME,
+        ObjectType NVARCHAR(50),
+        Definition NVARCHAR(MAX),
+        CreateDate DATETIME,
+        ModifyDate DATETIME
+    );
+
+    ----------------------------------------------------------------
+    -- Iterate online databases and populate local temp table
+    ----------------------------------------------------------------
+    DECLARE db_cursor CURSOR FOR
+        SELECT name
+        FROM sys.databases
+        WHERE state = 0;  -- only online DBs; change to exclude system DBs if desired
+
+    OPEN db_cursor;
+    FETCH NEXT FROM db_cursor INTO @DatabaseName;
+
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        BEGIN TRY
+            DECLARE @DBLiteral NVARCHAR(400) = N'''' + REPLACE(@DatabaseName, '''', '''''') + N'''';
+
+            SET @SQL = N'
+                USE ' + QUOTENAME(@DatabaseName) + N';
+                INSERT INTO #StoredProceduresFunctionsInfo (DatabaseName, SchemaName, ObjectName, ObjectType, Definition, CreateDate, ModifyDate)
+                SELECT
+                    ' + @DBLiteral + N' AS DatabaseName,
+                    s.name AS SchemaName,
+                    o.name AS ObjectName,
+                    CASE WHEN o.type = ''P'' THEN ''Procedure'' WHEN o.type = ''FN'' THEN ''Function'' ELSE o.type_desc END AS ObjectType,
+                    m.definition AS Definition,
+                    o.create_date AS CreateDate,
+                    o.modify_date AS ModifyDate
+                FROM sys.sql_modules m
+                INNER JOIN sys.objects o ON m.object_id = o.object_id
+                INNER JOIN sys.schemas s ON o.schema_id = s.schema_id
+                WHERE o.type IN (''P'', ''FN'');';
+
+            EXEC sp_executesql @SQL;
+        END TRY
+        BEGIN CATCH
+            PRINT 'Error reading DB: ' + ISNULL(@DatabaseName,'<null>') + ' -> ' + ERROR_MESSAGE();
+            -- continue with next database
+        END CATCH;
+
+        FETCH NEXT FROM db_cursor INTO @DatabaseName;
+    END
+
+    CLOSE db_cursor;
+    DEALLOCATE db_cursor;
+
+    ----------------------------------------------------------------
+    -- Ensure permanent table exists and has CreateDate/ModifyDate columns
+    ----------------------------------------------------------------
+    IF OBJECT_ID(N'DBAtools.dbo.StoredProcChange') IS NULL
+    BEGIN
+        EXEC sp_executesql N'
+        CREATE TABLE DBAtools.dbo.StoredProcChange (
+            RunDate DATETIME NOT NULL,
+            DatabaseName SYSNAME,
+            SchemaName SYSNAME,
+            ObjectName SYSNAME,
+            ObjectType NVARCHAR(50),
+            Definition NVARCHAR(MAX),
+            CreateDate DATETIME,
+            ModifyDate DATETIME
+        );';
+    END
+    ELSE
+    BEGIN
+        IF COL_LENGTH('DBAtools.dbo.StoredProcChange', 'CreateDate') IS NULL
+            EXEC sp_executesql N'ALTER TABLE DBAtools.dbo.StoredProcChange ADD CreateDate DATETIME NULL;';
+        IF COL_LENGTH('DBAtools.dbo.StoredProcChange', 'ModifyDate') IS NULL
+            EXEC sp_executesql N'ALTER TABLE DBAtools.dbo.StoredProcChange ADD ModifyDate DATETIME NULL;';
+    END
+
+    ----------------------------------------------------------------
+    -- Find most recent run (if any)
+    ----------------------------------------------------------------
+    SELECT @LastRun = MAX(RunDate) FROM DBAtools.dbo.StoredProcChange;
+
+    ----------------------------------------------------------------
+    -- If no previous run, insert all rows (initial population)
+    -- Otherwise insert only rows that are new or whose Definition changed
+    ----------------------------------------------------------------
+    IF @LastRun IS NULL
+    BEGIN
+        INSERT INTO DBAtools.dbo.StoredProcChange
+            (RunDate, DatabaseName, SchemaName, ObjectName, ObjectType, Definition, CreateDate, ModifyDate)
+        SELECT
+            @ThisRun, DatabaseName, SchemaName, ObjectName, ObjectType, Definition, CreateDate, ModifyDate
+        FROM #StoredProceduresFunctionsInfo;
+    END
+    ELSE
+    BEGIN
+        -- Insert objects that are new (no matching object in last run)
+        INSERT INTO DBAtools.dbo.StoredProcChange
+            (RunDate, DatabaseName, SchemaName, ObjectName, ObjectType, Definition, CreateDate, ModifyDate)
+        SELECT
+            @ThisRun, cur.DatabaseName, cur.SchemaName, cur.ObjectName, cur.ObjectType, cur.Definition, cur.CreateDate, cur.ModifyDate
+        FROM #StoredProceduresFunctionsInfo cur
+        LEFT JOIN (
+            SELECT DatabaseName, SchemaName, ObjectName, ObjectType, Definition
+            FROM DBAtools.dbo.StoredProcChange
+            WHERE RunDate = @LastRun
+        ) prev
+            ON cur.DatabaseName = prev.DatabaseName
+           AND cur.SchemaName = prev.SchemaName
+           AND cur.ObjectName = prev.ObjectName
+           AND cur.ObjectType = prev.ObjectType
+        WHERE prev.DatabaseName IS NULL  -- not present in last run (new object)
+           OR ISNULL(cur.Definition,'') <> ISNULL(prev.Definition,'');  -- definition changed
+    END
+
+    ----------------------------------------------------------------
+    -- Optional: return a small summary (counts)
+    ----------------------------------------------------------------
+    DECLARE @InsertedCount INT;
+    SELECT @InsertedCount = COUNT(*) FROM DBAtools.dbo.StoredProcChange WHERE RunDate = @ThisRun;
+
+    PRINT 'BHK_SendStoredProc2 completed. RunDate = ' + CONVERT(VARCHAR(30), @ThisRun, 121) + '; Changes inserted = ' + CONVERT(VARCHAR(20), ISNULL(@InsertedCount,0));
+
+    ----------------------------------------------------------------
+    -- Cleanup: drop local temp table
+    ----------------------------------------------------------------
+    IF OBJECT_ID('tempdb..#StoredProceduresFunctionsInfo') IS NOT NULL
+        DROP TABLE #StoredProceduresFunctionsInfo;
+END;
